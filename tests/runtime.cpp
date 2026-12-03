@@ -10,7 +10,10 @@ static void runNextWorker() {
   assert(!jobs.empty());
   auto* work = jobs.front();
   jobs.pop_front();
+  work->busy = K_WORK_RUNNING;
   work->handler(work);
+  // Zephyr still accesses the work item after the handler has returned.
+  work->busy = 0;
 }
 
 static void testReentrantFutureRelease() {
@@ -79,6 +82,33 @@ static void testDroppedFutureCallbacks(bool reject, bool queueFull) {
   Events.end();
 }
 
+static void testWorkerWorkLifetimeAndReuse() {
+  Events.begin();
+  Future<int> nested;
+  k_work* running = nullptr;
+  auto outer = Events.runAsync<int>([&](Deferred<int> d) {
+    nested = Events.runAsync<int>([](Deferred<int> inner) { inner.resolve(2); });
+    // The running work item cannot be reused, even after its callback moves out.
+    assert(jobs.front() != running);
+    d.resolve(1);
+  });
+  running = jobs.front();
+  runNextWorker();
+  auto* second = jobs.front();
+  runNextWorker();
+  Result<int> result;
+  assert(outer.tryGet(result) && result.isOk() && result.value() == 1);
+  assert(nested.tryGet(result) && result.isOk() && result.value() == 2);
+  for (int i = 0; i < 100; ++i) {
+    auto future = Events.runAsync<int>([](Deferred<int> d) { d.resolve(42); });
+    // Completed work items are reusable; sequential jobs must not grow the pool.
+    assert(jobs.front() == running || jobs.front() == second);
+    runNextWorker();
+    assert(future.tryGet(result) && result.isOk() && result.value() == 42);
+  }
+  Events.end();
+}
+
 int main() {
   testReentrantFutureRelease();
   testWorkerLimitAcrossRestart();
@@ -86,5 +116,6 @@ int main() {
   testDroppedFutureCallbacks(true, false);
   testDroppedFutureCallbacks(false, true);
   testDroppedFutureCallbacks(true, true);
+  testWorkerWorkLifetimeAndReuse();
   std::cout << "Runtime regressions passed\n";
 }

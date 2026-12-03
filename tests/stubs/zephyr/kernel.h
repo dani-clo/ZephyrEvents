@@ -18,7 +18,7 @@ struct k_mutex { std::recursive_mutex m; };
 inline void k_mutex_init(k_mutex*){}
 inline int k_mutex_lock(k_mutex* m,int){m->m.lock(); return 0;}
 inline int k_mutex_unlock(k_mutex* m){m->m.unlock(); return 0;}
-struct k_work {void (*handler)(k_work*);};
+struct k_work {void (*handler)(k_work*); int busy = 0;};
 struct k_work_delayable {k_work work;};
 struct k_work_q {};
 inline k_work_q k_sys_work_q;
@@ -29,7 +29,8 @@ inline k_work_delayable* k_work_delayable_from_work(k_work*w){return (k_work_del
 inline int k_work_cancel_delayable(k_work_delayable*){return 0;}
 inline int k_work_schedule_for_queue(k_work_q*,k_work_delayable*,int){return 1;}
 inline int k_work_reschedule_for_queue(k_work_q*,k_work_delayable*,int){return 1;}
-inline int k_work_submit_to_queue(k_work_q*,k_work*w){jobs.push_back(w); return 1;}
+inline int k_work_cancel(k_work*w){return w->busy;}
+inline int k_work_submit_to_queue(k_work_q*,k_work*w){w->busy=2;jobs.push_back(w); return 1;}
 inline void k_work_queue_start(k_work_q*,char*,size_t,int,void*){}
 inline void* k_work_queue_thread_get(k_work_q*){return nullptr;}
 inline void* k_current_get(){return nullptr;}

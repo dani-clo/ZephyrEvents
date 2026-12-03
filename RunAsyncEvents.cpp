@@ -96,6 +96,7 @@ struct RuntimeMutex {
 	struct WorkerJob {
 		struct k_work work;
 		std::function<void()> callback;
+		std::atomic<bool> completed{true};
 	};
 
 	void invokeCallbackPayload(void* context) {
@@ -111,12 +112,14 @@ struct RuntimeMutex {
 
 	void workerJobHandler(struct k_work* work) {
 		auto* job = CONTAINER_OF(work, WorkerJob, work);
-		auto callback = std::move(job->callback);
-		job->~WorkerJob();
-		k_free(job);
-		if (callback) {
-			callback();
+		{
+			auto callback = std::move(job->callback);
+			job->callback = nullptr;
+			if (callback) {
+				callback();
+			}
 		}
+		job->completed.store(true, std::memory_order_release);
 	}
 
 	struct TimerEntry {
@@ -181,6 +184,9 @@ struct RuntimeState {
 
 	std::vector<HandlerEntry> handlers;
 	std::vector<std::unique_ptr<TimerEntry>> timers;
+	// Like timer slots, work items must outlive their handlers: Zephyr accesses
+	// them again after return. Reuse idle slots and retain the pool across end().
+	std::vector<std::unique_ptr<WorkerJob>> workerJobs;
 	std::unordered_map<uint32_t, std::shared_ptr<FutureState>> futures;
 
 	struct k_msgq callbackQueue;
@@ -1184,43 +1190,49 @@ bool Runtime::enqueue(std::function<void()> callback) {
 
 bool Runtime::enqueueWorker(std::function<void()> callback) {
 	auto& state = rt();
-	uint32_t queueIndex = 0;
-
-	{
-		LockGuard<RuntimeMutex> lock(state.mutex);
-		if (!state.running || state.workerQueueCount == 0 ||
-				state.pendingWorkerJobs >= state.config.workerQueueCapacity) {
-			return false;
-		}
-		queueIndex = state.nextWorkerQueue++ % state.workerQueueCount;
-		++state.pendingWorkerJobs;
-	}
-
-	auto releaseSlot = [&state]() {
-		LockGuard<RuntimeMutex> lock(state.mutex);
-		if (state.pendingWorkerJobs > 0) {
-			--state.pendingWorkerJobs;
-		}
-	};
-
-	void* raw = k_malloc(sizeof(WorkerJob));
-	if (raw == nullptr) {
-		releaseSlot();
+	LockGuard<RuntimeMutex> lock(state.mutex);
+	if (!state.running || state.workerQueueCount == 0 ||
+			state.pendingWorkerJobs >= state.config.workerQueueCapacity) {
 		return false;
 	}
 
-	auto* job = new (raw) WorkerJob{};
+	WorkerJob* job = nullptr;
+	for (auto& slot : state.workerJobs) {
+		// Only probe completed callbacks: cancel must never remove queued jobs.
+		// k_work_cancel() returns the remaining busy flags and is exported by
+		// Arduino's Zephyr firmware, including versions without k_work_busy_get.
+		if (slot->completed.load(std::memory_order_acquire) &&
+				k_work_cancel(&slot->work) == 0) {
+			job = slot.get();
+			break;
+		}
+	}
+	if (job == nullptr) {
+		auto slot = std::unique_ptr<WorkerJob>(new (std::nothrow) WorkerJob{});
+		if (!slot) {
+			return false;
+		}
+		k_work_init(&slot->work, workerJobHandler);
+		job = slot.get();
+		state.workerJobs.push_back(std::move(slot));
+	}
+
+	const uint32_t queueIndex = state.nextWorkerQueue++ % state.workerQueueCount;
+	++state.pendingWorkerJobs;
+	job->completed.store(false, std::memory_order_relaxed);
 	// The job leaves the queue when a worker starts it.
-	job->callback = [releaseSlot, callback = std::move(callback)]() mutable {
-		releaseSlot();
+	job->callback = [&state, callback = std::move(callback)]() mutable {
+		{
+			LockGuard<RuntimeMutex> lock(state.mutex);
+			--state.pendingWorkerJobs;
+		}
 		callback();
 	};
-	k_work_init(&job->work, workerJobHandler);
 
 	if (k_work_submit_to_queue(&g_workerQueues[queueIndex], &job->work) < 0) {
-		job->~WorkerJob();
-		k_free(job);
-		releaseSlot();
+		job->callback = nullptr;
+		job->completed.store(true, std::memory_order_release);
+		--state.pendingWorkerJobs;
 		return false;
 	}
 

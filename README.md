@@ -125,6 +125,10 @@ Practical meaning of each field:
 - `workerThreadCount`: number of parallel workers (max 4); each has a 3 KB stack, and the stacks of all 4 are always reserved in RAM
 - `defaultTimeoutMs`: timeout applied to every future; change it per future with `withTimeout(ms)` (`0` disables it)
 
+Worker job slots are reused and retained across `end()`/`begin()`, up to the
+peak number of queued and running jobs. This lets Zephyr safely finish accessing
+each work item after its handler returns.
+
 ## Error Handling
 
 Errors are reported as `Error`:
