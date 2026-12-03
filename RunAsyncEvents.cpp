@@ -138,6 +138,10 @@ struct FutureState {
 	bool ready = false;
 	bool cancelled = false;
 	bool hasError = false;
+	// Set when the result is no longer wanted (cancel or timeout).
+	bool abandoned = false;
+	uint32_t futureRefs = 0;
+	uint32_t deferredRefs = 0;
 	uint64_t timeoutAtMs = 0;
 	Error error;
 	std::any value;
@@ -290,6 +294,14 @@ void queueFutureCallbacksLocked(RuntimeState& state, const std::shared_ptr<Futur
 	}
 }
 
+// Destroying a future state may destroy user handlers that own Future handles,
+// whose release looks the map up again: empty the map before destroying them.
+void clearFuturesLocked(RuntimeState& state) {
+	auto old = std::move(state.futures);
+	state.futures.clear();
+	old.clear();
+}
+
 }  // namespace
 
 Result<void> Result<void>::ok() {
@@ -311,6 +323,40 @@ bool Result<void>::isOk() const {
 
 const Error& Result<void>::error() const {
 	return error_;
+}
+
+Future<void>::Future(uint32_t token) : token_(token) {
+	Runtime::instance().futureRetain(token_, false);
+}
+
+Future<void>::Future(const Future& other) : token_(other.token_) {
+	Runtime::instance().futureRetain(token_, false);
+}
+
+Future<void>::Future(Future&& other) noexcept : token_(other.token_) {
+	other.token_ = 0;
+}
+
+Future<void>& Future<void>::operator=(const Future& other) {
+	if (this != &other) {
+		Runtime::instance().futureRetain(other.token_, false);
+		Runtime::instance().futureRelease(token_, false);
+		token_ = other.token_;
+	}
+	return *this;
+}
+
+Future<void>& Future<void>::operator=(Future&& other) noexcept {
+	if (this != &other) {
+		Runtime::instance().futureRelease(token_, false);
+		token_ = other.token_;
+		other.token_ = 0;
+	}
+	return *this;
+}
+
+Future<void>::~Future() {
+	Runtime::instance().futureRelease(token_, false);
 }
 
 Future<void>& Future<void>::onDone(SuccessHandler onSuccess) {
@@ -367,6 +413,40 @@ bool Future<void>::tryGet(Result<void>& out) const {
 	return true;
 }
 
+Deferred<void>::Deferred(uint32_t token) : token_(token) {
+	Runtime::instance().futureRetain(token_, true);
+}
+
+Deferred<void>::Deferred(const Deferred& other) : token_(other.token_) {
+	Runtime::instance().futureRetain(token_, true);
+}
+
+Deferred<void>::Deferred(Deferred&& other) noexcept : token_(other.token_) {
+	other.token_ = 0;
+}
+
+Deferred<void>& Deferred<void>::operator=(const Deferred& other) {
+	if (this != &other) {
+		Runtime::instance().futureRetain(other.token_, true);
+		Runtime::instance().futureRelease(token_, true);
+		token_ = other.token_;
+	}
+	return *this;
+}
+
+Deferred<void>& Deferred<void>::operator=(Deferred&& other) noexcept {
+	if (this != &other) {
+		Runtime::instance().futureRelease(token_, true);
+		token_ = other.token_;
+		other.token_ = 0;
+	}
+	return *this;
+}
+
+Deferred<void>::~Deferred() {
+	Runtime::instance().futureRelease(token_, true);
+}
+
 bool Deferred<void>::resolve() {
 	return Runtime::instance().futureResolveAny(token_, std::any());
 }
@@ -376,7 +456,7 @@ bool Deferred<void>::reject(Error error) {
 }
 
 bool Deferred<void>::isCancelled() const {
-	return Runtime::instance().futureIsCancelled(token_);
+	return Runtime::instance().futureIsAbandoned(token_);
 }
 
 Runtime& Runtime::instance() {
@@ -455,11 +535,10 @@ bool Runtime::begin(const Config& config) {
 	}
 
 	state.running = true;
-	state.nextSubscriptionId = 1;
-	state.nextTimerId = 1;
-	state.nextFutureToken = 1;
+	// Ids and tokens keep counting across begin()/end() so that handles from a
+	// previous session never alias new subscriptions, timers or futures.
 	state.handlers.clear();
-	state.futures.clear();
+	clearFuturesLocked(state);
 	return true;
 }
 
@@ -473,7 +552,7 @@ void Runtime::end() {
 		timer->active = false;
 		timer->callback = nullptr;
 	}
-	state.futures.clear();
+	clearFuturesLocked(state);
 	drainCallbackQueueLocked(state);
 }
 
@@ -495,15 +574,21 @@ void Runtime::update(uint32_t budgetMs) {
 
 		const uint64_t now = nowMs();
 
+		// Collect first: dispatching may destroy handlers whose captured Future
+		// handles modify the map, which must not happen while iterating it.
+		std::vector<std::shared_ptr<FutureState>> expired;
 		for (auto& item : state.futures) {
 			auto& fs = item.second;
-			if (!fs || fs->ready || fs->timeoutAtMs == 0 || fs->timeoutAtMs > now) {
-				continue;
+			if (fs && !fs->ready && fs->timeoutAtMs != 0 && fs->timeoutAtMs <= now) {
+				expired.push_back(fs);
 			}
+		}
 
+		for (auto& fs : expired) {
 			fs->ready = true;
 			fs->hasError = true;
 			fs->cancelled = false;
+			fs->abandoned = true;
 			fs->error.code = ErrorCode::Timeout;
 			fs->error.message = "future timeout";
 			queueFutureCallbacksLocked(state, fs);
@@ -699,21 +784,7 @@ bool Runtime::cancelTimer(uint32_t timerId) {
 }
 
 Future<void> Runtime::runAsync(std::function<void(Deferred<void>)> start) {
-	const uint32_t token = allocFutureToken();
-	if (token == 0) {
-		return Future<void>();
-	}
-
-	if (!enqueueWorker([start = std::move(start), token]() mutable {
-		start(Deferred<void>(token));
-	})) {
-		Error err;
-		err.code = ErrorCode::QueueFull;
-		err.message = "worker queue full";
-		futureReject(token, std::move(err));
-	}
-
-	return Future<void>(token);
+	return createDeferred<void>(std::move(start));
 }
 
 void Runtime::futureOnSuccess(uint32_t token, std::function<void(const std::any&)> onSuccess) {
@@ -800,6 +871,7 @@ bool Runtime::futureCancel(uint32_t token) {
 	auto& fs = it->second;
 	fs->ready = true;
 	fs->cancelled = true;
+	fs->abandoned = true;
 	fs->hasError = true;
 	fs->error.code = ErrorCode::Cancelled;
 	fs->error.message = "future cancelled";
@@ -826,6 +898,69 @@ bool Runtime::futureIsCancelled(uint32_t token) const {
 	LockGuard<RuntimeMutex> lock(state.mutex);
 	auto it = state.futures.find(token);
 	return it != state.futures.end() && it->second && it->second->cancelled;
+}
+
+bool Runtime::futureIsAbandoned(uint32_t token) const {
+	auto& state = rt();
+	LockGuard<RuntimeMutex> lock(state.mutex);
+	auto it = state.futures.find(token);
+	// A future that no longer exists is not wanted by anyone either.
+	return it == state.futures.end() || !it->second || it->second->abandoned;
+}
+
+void Runtime::futureRetain(uint32_t token, bool deferred) {
+	if (token == 0) {
+		return;
+	}
+
+	auto& state = rt();
+	LockGuard<RuntimeMutex> lock(state.mutex);
+	auto it = state.futures.find(token);
+	if (it == state.futures.end() || !it->second) {
+		return;
+	}
+
+	if (deferred) {
+		++it->second->deferredRefs;
+	} else {
+		++it->second->futureRefs;
+	}
+}
+
+void Runtime::futureRelease(uint32_t token, bool deferred) {
+	if (token == 0) {
+		return;
+	}
+
+	auto& state = rt();
+	LockGuard<RuntimeMutex> lock(state.mutex);
+	auto it = state.futures.find(token);
+	if (it == state.futures.end() || !it->second) {
+		return;
+	}
+
+	auto fs = it->second;
+	uint32_t& refs = deferred ? fs->deferredRefs : fs->futureRefs;
+	if (refs > 0) {
+		--refs;
+	}
+
+	// The last Deferred went away without resolving: nobody can complete this
+	// future anymore, so fail it instead of leaving it pending forever.
+	if (deferred && fs->deferredRefs == 0 && !fs->ready) {
+		fs->ready = true;
+		fs->hasError = true;
+		fs->error.code = ErrorCode::InvalidState;
+		fs->error.message = "deferred dropped without resolve or reject";
+		queueFutureCallbacksLocked(state, fs);
+	}
+
+	// Queued callbacks hold their own copies of handlers and payload.
+	if (fs->futureRefs == 0 && fs->deferredRefs == 0) {
+		// Dispatching may destroy captured Future handles and recursively erase
+		// this entry. Look it up by token instead of reusing the old iterator.
+		state.futures.erase(token);
+	}
 }
 
 bool Runtime::futureTryGetAny(uint32_t token, std::any& outValue, Error& outError,
@@ -887,8 +1022,16 @@ uint32_t Runtime::allocFutureToken() {
 		return 0;
 	}
 
-	const uint32_t token = state.nextFutureToken++;
-	state.futures.emplace(token, std::make_shared<FutureState>());
+	uint32_t token = state.nextFutureToken++;
+	if (token == 0) {
+		token = state.nextFutureToken++;
+	}
+
+	auto fs = std::make_shared<FutureState>();
+	if (state.config.defaultTimeoutMs > 0) {
+		fs->timeoutAtMs = nowMs() + state.config.defaultTimeoutMs;
+	}
+	state.futures.emplace(token, std::move(fs));
 	return token;
 }
 

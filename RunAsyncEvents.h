@@ -82,6 +82,11 @@ class Future {
 	using FinallyHandler = std::function<void()>;
 
 	Future() = default;
+	Future(const Future& other);
+	Future(Future&& other) noexcept;
+	Future& operator=(const Future& other);
+	Future& operator=(Future&& other) noexcept;
+	~Future();
 
 	Future<T>& onDone(SuccessHandler handler);
 	Future<T>& onError(ErrorHandler handler);
@@ -97,7 +102,7 @@ class Future {
 
  private:
 	friend class Runtime;
-	explicit Future(uint32_t token) : token_(token) {}
+	explicit Future(uint32_t token);
 
 	uint32_t token_ = 0;
 };
@@ -110,6 +115,11 @@ class Future<void> {
 	using FinallyHandler = std::function<void()>;
 
 	Future() = default;
+	Future(const Future& other);
+	Future(Future&& other) noexcept;
+	Future& operator=(const Future& other);
+	Future& operator=(Future&& other) noexcept;
+	~Future();
 
 	Future<void>& onDone(SuccessHandler handler);
 	Future<void>& onError(ErrorHandler handler);
@@ -125,7 +135,7 @@ class Future<void> {
 
  private:
 	friend class Runtime;
-	explicit Future(uint32_t token) : token_(token) {}
+	explicit Future(uint32_t token);
 
 	uint32_t token_ = 0;
 };
@@ -143,14 +153,20 @@ template <typename T>
 class Deferred {
  public:
 	Deferred() = default;
+	Deferred(const Deferred& other);
+	Deferred(Deferred&& other) noexcept;
+	Deferred& operator=(const Deferred& other);
+	Deferred& operator=(Deferred&& other) noexcept;
+	~Deferred();
 
 	bool resolve(T value);
 	bool reject(Error error);
+	// True once nobody waits for the result anymore (cancelled or timed out).
 	bool isCancelled() const;
 
  private:
 	friend class Runtime;
-	explicit Deferred(uint32_t token) : token_(token) {}
+	explicit Deferred(uint32_t token);
 
 	uint32_t token_ = 0;
 };
@@ -159,14 +175,20 @@ template <>
 class Deferred<void> {
  public:
 	Deferred() = default;
+	Deferred(const Deferred& other);
+	Deferred(Deferred&& other) noexcept;
+	Deferred& operator=(const Deferred& other);
+	Deferred& operator=(Deferred&& other) noexcept;
+	~Deferred();
 
 	bool resolve();
 	bool reject(Error error);
+	// True once nobody waits for the result anymore (cancelled or timed out).
 	bool isCancelled() const;
 
  private:
 	friend class Runtime;
-	explicit Deferred(uint32_t token) : token_(token) {}
+	explicit Deferred(uint32_t token);
 
 	uint32_t token_ = 0;
 };
@@ -231,6 +253,12 @@ class Runtime {
 									 bool& outHasError) const;
 	bool futureResolveAny(uint32_t token, std::any value);
 	bool futureReject(uint32_t token, Error error);
+	bool futureIsAbandoned(uint32_t token) const;
+
+	// Handle reference counting: a future's state is freed once no Future and
+	// no Deferred refer to it anymore.
+	void futureRetain(uint32_t token, bool deferred);
+	void futureRelease(uint32_t token, bool deferred);
 
  private:
 	using RawEventHandler = std::function<void(const void*)>;
@@ -293,6 +321,46 @@ T& Result<T>::value() {
 template <typename T>
 const Error& Result<T>::error() const {
 	return error_;
+}
+
+template <typename T>
+Future<T>::Future(uint32_t token) : token_(token) {
+	Runtime::instance().futureRetain(token_, false);
+}
+
+template <typename T>
+Future<T>::Future(const Future& other) : token_(other.token_) {
+	Runtime::instance().futureRetain(token_, false);
+}
+
+template <typename T>
+Future<T>::Future(Future&& other) noexcept : token_(other.token_) {
+	other.token_ = 0;
+}
+
+template <typename T>
+Future<T>& Future<T>::operator=(const Future& other) {
+	if (this != &other) {
+		Runtime::instance().futureRetain(other.token_, false);
+		Runtime::instance().futureRelease(token_, false);
+		token_ = other.token_;
+	}
+	return *this;
+}
+
+template <typename T>
+Future<T>& Future<T>::operator=(Future&& other) noexcept {
+	if (this != &other) {
+		Runtime::instance().futureRelease(token_, false);
+		token_ = other.token_;
+		other.token_ = 0;
+	}
+	return *this;
+}
+
+template <typename T>
+Future<T>::~Future() {
+	Runtime::instance().futureRelease(token_, false);
 }
 
 template <typename T>
@@ -361,6 +429,46 @@ bool Future<T>::tryGet(Result<T>& out) const {
 }
 
 template <typename T>
+Deferred<T>::Deferred(uint32_t token) : token_(token) {
+	Runtime::instance().futureRetain(token_, true);
+}
+
+template <typename T>
+Deferred<T>::Deferred(const Deferred& other) : token_(other.token_) {
+	Runtime::instance().futureRetain(token_, true);
+}
+
+template <typename T>
+Deferred<T>::Deferred(Deferred&& other) noexcept : token_(other.token_) {
+	other.token_ = 0;
+}
+
+template <typename T>
+Deferred<T>& Deferred<T>::operator=(const Deferred& other) {
+	if (this != &other) {
+		Runtime::instance().futureRetain(other.token_, true);
+		Runtime::instance().futureRelease(token_, true);
+		token_ = other.token_;
+	}
+	return *this;
+}
+
+template <typename T>
+Deferred<T>& Deferred<T>::operator=(Deferred&& other) noexcept {
+	if (this != &other) {
+		Runtime::instance().futureRelease(token_, true);
+		token_ = other.token_;
+		other.token_ = 0;
+	}
+	return *this;
+}
+
+template <typename T>
+Deferred<T>::~Deferred() {
+	Runtime::instance().futureRelease(token_, true);
+}
+
+template <typename T>
 bool Deferred<T>::resolve(T value) {
 	return Runtime::instance().futureResolveAny(token_, std::any(std::move(value)));
 }
@@ -372,7 +480,7 @@ bool Deferred<T>::reject(Error error) {
 
 template <typename T>
 bool Deferred<T>::isCancelled() const {
-	return Runtime::instance().futureIsCancelled(token_);
+	return Runtime::instance().futureIsAbandoned(token_);
 }
 
 template <typename T>
@@ -382,8 +490,12 @@ Future<T> Runtime::createDeferred(std::function<void(Deferred<T>)> start) {
 		return Future<T>();
 	}
 
-	if (!enqueueWorker([start = std::move(start), token]() mutable {
-		start(Deferred<T>(token));
+	// The Future and a Deferred are created before enqueueing, so the state stays
+	// alive even if the job cannot be queued and is destroyed immediately.
+	Future<T> future(token);
+	Deferred<T> deferred(token);
+	if (!enqueueWorker([start = std::move(start), deferred]() mutable {
+		start(std::move(deferred));
 	})) {
 		Error err;
 		err.code = ErrorCode::QueueFull;
@@ -391,7 +503,7 @@ Future<T> Runtime::createDeferred(std::function<void(Deferred<T>)> start) {
 		futureReject(token, std::move(err));
 	}
 
-	return Future<T>(token);
+	return future;
 }
 
 }  // namespace arduino_events

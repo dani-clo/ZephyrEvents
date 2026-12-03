@@ -95,7 +95,7 @@ Inside the async job you receive a `Deferred<T>`:
 
 - `deferred.resolve(value)` for success
 - `deferred.reject(error)` for failure
-- `deferred.isCancelled()` to stop work that is no longer needed
+- `deferred.isCancelled()` to stop work that is no longer needed (cancelled or timed out)
 
 ## Configuration (`Config`)
 
@@ -121,7 +121,7 @@ Practical meaning of each field:
 - `eventQueueCapacity`: how many callbacks can be queued
 - `workerQueueCapacity`: internal capacity used for jobs/timers
 - `workerThreadCount`: number of parallel workers (max 4)
-- `defaultTimeoutMs`: available in config (use `withTimeout(...)` on futures)
+- `defaultTimeoutMs`: timeout applied to every future; change it per future with `withTimeout(ms)` (`0` disables it)
 
 ## Error Handling
 
