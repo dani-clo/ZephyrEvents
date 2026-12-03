@@ -43,6 +43,10 @@ struct Error {
 template <typename T>
 class Result {
  public:
+	// A default-constructed Result is an error with ErrorCode::None, ready to
+	// be filled by Future::tryGet().
+	Result() = default;
+
 	static Result<T> ok(T value);
 	static Result<T> err(Error error);
 
@@ -52,8 +56,6 @@ class Result {
 	const Error& error() const;
 
  private:
-	Result() = default;
-
 	bool ok_ = false;
 	T value_{};
 	Error error_{};
@@ -62,6 +64,10 @@ class Result {
 template <>
 class Result<void> {
  public:
+	// A default-constructed Result is an error with ErrorCode::None, ready to
+	// be filled by Future::tryGet().
+	Result() = default;
+
 	static Result<void> ok();
 	static Result<void> err(Error error);
 
@@ -69,8 +75,6 @@ class Result<void> {
 	const Error& error() const;
 
  private:
-	Result() = default;
-
 	bool ok_ = false;
 	Error error_{};
 };
