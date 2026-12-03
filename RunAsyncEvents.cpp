@@ -165,6 +165,7 @@ struct RuntimeState {
 	uint32_t timerGeneration = 0;
 	size_t workerQueueCount = 1;
 	uint32_t nextWorkerQueue = 0;
+	size_t pendingWorkerJobs = 0;
 
 	std::vector<HandlerEntry> handlers;
 	std::vector<std::unique_ptr<TimerEntry>> timers;
@@ -180,6 +181,18 @@ struct RuntimeState {
 RuntimeState& rt() {
 	static RuntimeState s;
 	return s;
+}
+
+// Stops a timer and frees its slot. If its handler is running right now, it is
+// waiting for the mutex (the system work queue is cooperative, so it cannot be
+// preempted after releasing it): the slot stays reserved until the handler
+// sees the cancellation, so it is never reused under a running handler.
+void releaseTimerLocked(TimerEntry& timer) {
+	const int busy = k_work_cancel_delayable(&timer.work);
+	timer.cancelled = true;
+	timer.active = false;
+	timer.callback = nullptr;
+	timer.pending = (busy & K_WORK_RUNNING) != 0;
 }
 
 bool pushCallbackLocked(RuntimeState& state, std::function<void()> callback) {
@@ -240,7 +253,7 @@ void timerWorkHandler(struct k_work* work) {
 
 	(void)pushCallbackLocked(state, timer->callback);
 
-	if (timer->repeat && !timer->cancelled) {
+	if (timer->repeat) {
 		const int rc = k_work_reschedule_for_queue(
 				&k_sys_work_q, &timer->work, K_MSEC(timer->periodMs));
 		if (rc < 0) {
@@ -552,25 +565,25 @@ bool Runtime::begin(const Config& config) {
 		}
 	}
 
-	if (state.timers.size() != state.config.workerQueueCapacity) {
-		state.timers.clear();
-		state.timers.reserve(state.config.workerQueueCapacity);
-		for (size_t i = 0; i < state.config.workerQueueCapacity; ++i) {
-			auto timer = std::make_unique<TimerEntry>();
-			timer->generation = state.timerGeneration;
-			k_work_init_delayable(&timer->work, timerWorkHandler);
-			state.timers.push_back(std::move(timer));
-		}
-	} else {
-		for (auto& timer : state.timers) {
-			timer->id = 0;
-			timer->periodMs = 0;
-			timer->repeat = false;
-			timer->cancelled = true;
-			timer->active = false;
-			timer->generation = state.timerGeneration;
-			timer->callback = nullptr;
-		}
+	if (state.config.maxTimers == 0) {
+		state.config.maxTimers = 1;
+	}
+
+	// Timer slots are never destroyed: their work items may still be queued or
+	// running on the system work queue. The pool only grows, and maxTimers
+	// limits how many slots are used.
+	for (auto& timer : state.timers) {
+		releaseTimerLocked(*timer);
+		timer->id = 0;
+		timer->periodMs = 0;
+		timer->repeat = false;
+		timer->generation = state.timerGeneration;
+	}
+	while (state.timers.size() < state.config.maxTimers) {
+		auto timer = std::make_unique<TimerEntry>();
+		timer->generation = state.timerGeneration;
+		k_work_init_delayable(&timer->work, timerWorkHandler);
+		state.timers.push_back(std::move(timer));
 	}
 
 	state.running = true;
@@ -587,10 +600,10 @@ void Runtime::end() {
 	state.running = false;
 	state.handlers.clear();
 	for (auto& timer : state.timers) {
-		timer->cancelled = true;
-		timer->active = false;
-		timer->callback = nullptr;
+		releaseTimerLocked(*timer);
 	}
+	// Queued jobs survive end(). Keep their slots counted until a worker
+	// starts them, including if begin() starts a new session in the meantime.
 	clearFuturesLocked(state);
 	drainCallbackQueueLocked(state);
 }
@@ -738,7 +751,9 @@ uint32_t Runtime::after(uint32_t delayMs, std::function<void()> callback) {
 		return 0;
 	}
 
-	for (auto& timer : state.timers) {
+	const size_t usable = std::min(state.timers.size(), state.config.maxTimers);
+	for (size_t i = 0; i < usable; ++i) {
+		auto& timer = state.timers[i];
 		if (timer->active || timer->pending) {
 			continue;
 		}
@@ -774,7 +789,9 @@ uint32_t Runtime::every(uint32_t periodMs, std::function<void()> callback) {
 		return 0;
 	}
 
-	for (auto& timer : state.timers) {
+	const size_t usable = std::min(state.timers.size(), state.config.maxTimers);
+	for (size_t i = 0; i < usable; ++i) {
+		auto& timer = state.timers[i];
 		if (timer->active || timer->pending) {
 			continue;
 		}
@@ -804,12 +821,15 @@ uint32_t Runtime::every(uint32_t periodMs, std::function<void()> callback) {
 }
 
 bool Runtime::cancelTimer(uint32_t timerId) {
+	if (timerId == 0) {
+		return false;
+	}
+
 	auto& state = rt();
 	LockGuard<RuntimeMutex> lock(state.mutex);
 	for (auto& timer : state.timers) {
-		if ((timer->active || timer->pending) && timer->id == timerId) {
-			timer->cancelled = true;
-			timer->active = false;
+		if (timer->active && timer->id == timerId) {
+			releaseTimerLocked(*timer);
 			return true;
 		}
 	}
@@ -1084,24 +1104,39 @@ bool Runtime::enqueueWorker(std::function<void()> callback) {
 
 	{
 		LockGuard<RuntimeMutex> lock(state.mutex);
-		if (!state.running || state.workerQueueCount == 0) {
+		if (!state.running || state.workerQueueCount == 0 ||
+				state.pendingWorkerJobs >= state.config.workerQueueCapacity) {
 			return false;
 		}
 		queueIndex = state.nextWorkerQueue++ % state.workerQueueCount;
+		++state.pendingWorkerJobs;
 	}
+
+	auto releaseSlot = [&state]() {
+		LockGuard<RuntimeMutex> lock(state.mutex);
+		if (state.pendingWorkerJobs > 0) {
+			--state.pendingWorkerJobs;
+		}
+	};
 
 	void* raw = k_malloc(sizeof(WorkerJob));
 	if (raw == nullptr) {
+		releaseSlot();
 		return false;
 	}
 
 	auto* job = new (raw) WorkerJob{};
-	job->callback = std::move(callback);
+	// The job leaves the queue when a worker starts it.
+	job->callback = [releaseSlot, callback = std::move(callback)]() mutable {
+		releaseSlot();
+		callback();
+	};
 	k_work_init(&job->work, workerJobHandler);
 
 	if (k_work_submit_to_queue(&g_workerQueues[queueIndex], &job->work) < 0) {
 		job->~WorkerJob();
 		k_free(job);
+		releaseSlot();
 		return false;
 	}
 

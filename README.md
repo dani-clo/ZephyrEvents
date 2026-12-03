@@ -79,7 +79,7 @@ When you publish an event, callbacks run in the sketch context through `update()
 - `Events.every(ms, callback)` runs periodically
 - `Events.cancelTimer(id)` cancels a timer
 
-Both APIs return a `timerId` (`uint32_t`). If it returns `0`, the timer was not created.
+Both APIs return a `timerId` (`uint32_t`). If it returns `0`, the timer was not created (for example because `maxTimers` timers are already active).
 
 ### 3) Async (`runAsync`, `Future`, `Deferred`)
 
@@ -111,6 +111,7 @@ Or customize:
 Config cfg;
 cfg.eventQueueCapacity = 32;
 cfg.workerQueueCapacity = 16;
+cfg.maxTimers = 16;
 cfg.workerThreadCount = 1;
 cfg.defaultTimeoutMs = 30000;
 arduino_events::begin(cfg);
@@ -119,7 +120,8 @@ arduino_events::begin(cfg);
 Practical meaning of each field:
 
 - `eventQueueCapacity`: how many events and callbacks can wait for `update()`
-- `workerQueueCapacity`: internal capacity used for jobs/timers
+- `workerQueueCapacity`: how many `runAsync` jobs can wait for a free worker; beyond that the future fails with `QueueFull`
+- `maxTimers`: how many timers (`after`/`every`) can be active at the same time
 - `workerThreadCount`: number of parallel workers (max 4)
 - `defaultTimeoutMs`: timeout applied to every future; change it per future with `withTimeout(ms)` (`0` disables it)
 

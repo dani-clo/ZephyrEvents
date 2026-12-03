@@ -33,7 +33,7 @@ void setup() {
 
   Config cfg;
   cfg.eventQueueCapacity = 16;
-  cfg.workerQueueCapacity = 8;
+  cfg.maxTimers = 8;
   arduino_events::begin(cfg);
 
   oneShotTimerId = Events.after(3000, onOneShot);

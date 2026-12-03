@@ -18,8 +18,12 @@ using String = std::string;
 namespace arduino_events {
 
 struct Config {
+	// Events and callbacks waiting for update().
 	size_t eventQueueCapacity = 32;
+	// runAsync() jobs waiting for a free worker; more fail with QueueFull.
 	size_t workerQueueCapacity = 16;
+	// Timers (after/every) that can be active at the same time.
+	size_t maxTimers = 16;
 	uint8_t workerThreadCount = 1;
 	uint32_t defaultTimeoutMs = 30000;
 };

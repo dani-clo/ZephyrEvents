@@ -51,7 +51,7 @@ void setup() {
 
   Config cfg;
   cfg.eventQueueCapacity = 16;
-  cfg.workerQueueCapacity = 8;
+  cfg.maxTimers = 8;
   arduino_events::begin(cfg);
 
   subA = Events.listen<ButtonPressed>(onButtonA);

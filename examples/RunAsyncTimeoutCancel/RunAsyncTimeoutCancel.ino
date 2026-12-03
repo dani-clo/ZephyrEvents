@@ -80,7 +80,7 @@ void setup() {
 
   Config cfg;
   cfg.eventQueueCapacity = 24;
-  cfg.workerQueueCapacity = 8;
+  cfg.maxTimers = 8;
   arduino_events::begin(cfg);
 
   successFuture = Events.runAsync<int>(startSuccess);
