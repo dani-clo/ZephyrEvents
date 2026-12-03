@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <any>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <unordered_map>
@@ -66,10 +67,14 @@ struct RuntimeMutex {
 	 struct k_mutex mutex_;
 };
 
+	// One slot of the main-context queue: either a callback (eventTypeId == 0)
+	// or a posted event, stored in inlineEvent or, if context is set, on heap.
 	struct QueuedCallback {
 		void (*invoke)(void*) = nullptr;
 		void (*destroy)(void*) = nullptr;
 		void* context = nullptr;
+		size_t eventTypeId = 0;
+		alignas(std::max_align_t) uint8_t inlineEvent[Runtime::kInlineEventSize];
 	};
 
 	struct CallbackPayload {
@@ -131,7 +136,6 @@ struct HandlerEntry {
 	size_t eventTypeId = 0;
 	std::function<void(const void*)> handler;
 	bool once = false;
-	bool removed = false;
 };
 
 struct FutureState {
@@ -153,7 +157,8 @@ struct FutureState {
 
 struct RuntimeState {
 	Config config;
-	bool running = false;
+	// volatile: also read from interrupt context by post(), without the mutex.
+	volatile bool running = false;
 	uint32_t nextSubscriptionId = 1;
 	uint32_t nextTimerId = 1;
 	uint32_t nextFutureToken = 1;
@@ -167,7 +172,7 @@ struct RuntimeState {
 
 	struct k_msgq callbackQueue;
 	std::vector<char> callbackQueueStorage;
-	bool callbackQueueReady = false;
+	volatile bool callbackQueueReady = false;
 
 	mutable RuntimeMutex mutex;
 };
@@ -291,6 +296,40 @@ void queueFutureCallbacksLocked(RuntimeState& state, const std::shared_ptr<Futur
 		if (!pushCallbackLocked(state, std::move(cb))) {
 			break;
 		}
+	}
+}
+
+// Runs the listeners of one event in the calling (sketch) context.
+void dispatchEvent(RuntimeState& state, size_t eventTypeId, const void* eventData) {
+	std::vector<std::function<void(const void*)>> toRun;
+
+	{
+		LockGuard<RuntimeMutex> lock(state.mutex);
+		if (!state.running) {
+			return;
+		}
+
+		bool anyOnce = false;
+		for (auto& h : state.handlers) {
+			if (h.eventTypeId != eventTypeId) {
+				continue;
+			}
+			toRun.push_back(h.handler);
+			anyOnce = anyOnce || h.once;
+		}
+
+		if (anyOnce) {
+			state.handlers.erase(
+					std::remove_if(state.handlers.begin(), state.handlers.end(),
+												 [eventTypeId](const HandlerEntry& h) {
+													 return h.once && h.eventTypeId == eventTypeId;
+												 }),
+					state.handlers.end());
+		}
+	}
+
+	for (auto& fn : toRun) {
+		fn(eventData);
 	}
 }
 
@@ -606,7 +645,10 @@ void Runtime::update(uint32_t budgetMs) {
 			}
 		}
 
-		if (queued.invoke != nullptr && queued.context != nullptr) {
+		if (queued.eventTypeId != 0) {
+			dispatchEvent(state, queued.eventTypeId,
+										queued.context != nullptr ? queued.context : queued.inlineEvent);
+		} else if (queued.invoke != nullptr && queued.context != nullptr) {
 			queued.invoke(queued.context);
 		}
 		if (queued.destroy != nullptr && queued.context != nullptr) {
@@ -635,48 +677,39 @@ Subscription Runtime::registerHandler(size_t eventTypeId, RawEventHandler handle
 	return Subscription{state.handlers.back().id};
 }
 
-bool Runtime::emitRaw(size_t eventTypeId, const void* eventData, size_t eventSize) {
-	(void)eventSize;
+bool Runtime::inIsr() {
+	return k_is_in_isr();
+}
 
+bool Runtime::postInline(size_t eventTypeId, const void* eventData, size_t eventSize) {
+	// No mutex here: this path must work from interrupt handlers. k_msgq is
+	// ISR-safe and the flags are only changed by begin()/end().
 	auto& state = rt();
-	std::vector<uint32_t> consumed;
-	std::vector<std::function<void(const void*)>> toRun;
-
-	{
-		LockGuard<RuntimeMutex> lock(state.mutex);
-		if (!state.running) {
-			return false;
-		}
-
-		for (auto& h : state.handlers) {
-			if (h.removed || h.eventTypeId != eventTypeId) {
-				continue;
-			}
-			toRun.push_back(h.handler);
-			if (h.once) {
-				consumed.push_back(h.id);
-			}
-		}
-
-		if (!consumed.empty()) {
-			for (auto id : consumed) {
-				for (auto& h : state.handlers) {
-					if (h.id == id) {
-						h.removed = true;
-						break;
-					}
-				}
-			}
-
-			state.handlers.erase(
-					std::remove_if(state.handlers.begin(), state.handlers.end(),
-												 [](const HandlerEntry& h) { return h.removed; }),
-					state.handlers.end());
-		}
+	if (!state.running || !state.callbackQueueReady || eventSize > kInlineEventSize) {
+		return false;
 	}
 
-	for (auto& fn : toRun) {
-		fn(eventData);
+	QueuedCallback queued;
+	queued.eventTypeId = eventTypeId;
+	memcpy(queued.inlineEvent, eventData, eventSize);
+	return k_msgq_put(&state.callbackQueue, &queued, K_NO_WAIT) == 0;
+}
+
+bool Runtime::postOwned(size_t eventTypeId, void* eventData, void (*destroy)(void*)) {
+	auto& state = rt();
+	LockGuard<RuntimeMutex> lock(state.mutex);
+	if (!state.running || !state.callbackQueueReady) {
+		destroy(eventData);
+		return false;
+	}
+
+	QueuedCallback queued;
+	queued.eventTypeId = eventTypeId;
+	queued.context = eventData;
+	queued.destroy = destroy;
+	if (k_msgq_put(&state.callbackQueue, &queued, K_NO_WAIT) != 0) {
+		destroy(eventData);
+		return false;
 	}
 	return true;
 }

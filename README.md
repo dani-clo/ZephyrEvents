@@ -16,7 +16,7 @@ This library is useful when you want to:
 Avoid using it if:
 
 - you only need simple timing (millis())
-- you are dealing directly with hardware interrupts
+- you need to do the work inside a hardware interrupt: from an interrupt you can only `post()` small plain events (up to 32 bytes, no `String`), handled later in `update()`
 
 Unlike task schedulers or input-specific libraries, RunAsyncEvents is a
 general-purpose event system.
@@ -68,7 +68,7 @@ void loop() {
 
 - `Events.listen<EventT>(callback)` registers a listener
 - `Events.listenOnce<EventT>(callback)` runs once, then auto-removes
-- `Events.post(EventT{...})` publishes the event
+- `Events.post(EventT{...})` queues a copy of the event (returns `false` if the queue is full)
 - `Events.unlisten(subscription)` removes a listener
 
 When you publish an event, callbacks run in the sketch context through `update()`.
@@ -118,7 +118,7 @@ arduino_events::begin(cfg);
 
 Practical meaning of each field:
 
-- `eventQueueCapacity`: how many callbacks can be queued
+- `eventQueueCapacity`: how many events and callbacks can wait for `update()`
 - `workerQueueCapacity`: internal capacity used for jobs/timers
 - `workerThreadCount`: number of parallel workers (max 4)
 - `defaultTimeoutMs`: timeout applied to every future; change it per future with `withTimeout(ms)` (`0` disables it)

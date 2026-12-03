@@ -11,6 +11,7 @@ using String = std::string;
 #include <cstdint>
 #include <any>
 #include <functional>
+#include <new>
 #include <type_traits>
 #include <utility>
 
@@ -222,9 +223,30 @@ class Runtime {
 											 true);
 	}
 
+	// Events up to this size that are trivially copyable (no String, no
+	// pointers to owned memory) are stored inside the queue itself.
+	static constexpr size_t kInlineEventSize = 32;
+
+	// Queues a copy of the event; listeners run later, from update().
+	// Safe from interrupt handlers for trivially copyable events of at most
+	// kInlineEventSize bytes. Returns false if the event could not be queued.
 	template <typename EventT>
 	bool post(const EventT& event) {
-		return emitRaw(typeId<EventT>(), static_cast<const void*>(&event), sizeof(EventT));
+		if constexpr (std::is_trivially_copyable<EventT>::value &&
+									sizeof(EventT) <= kInlineEventSize &&
+									alignof(EventT) <= alignof(std::max_align_t)) {
+			return postInline(typeId<EventT>(), &event, sizeof(EventT));
+		} else {
+			if (inIsr()) {
+				return false;
+			}
+			auto* copy = new (std::nothrow) EventT(event);
+			if (copy == nullptr) {
+				return false;
+			}
+			return postOwned(typeId<EventT>(), copy,
+											 [](void* raw) { delete static_cast<EventT*>(raw); });
+		}
 	}
 
 	bool unlisten(Subscription subscription);
@@ -272,7 +294,9 @@ class Runtime {
 	}
 
 	Subscription registerHandler(size_t eventTypeId, RawEventHandler handler, bool once);
-	bool emitRaw(size_t eventTypeId, const void* eventData, size_t eventSize);
+	static bool inIsr();
+	bool postInline(size_t eventTypeId, const void* eventData, size_t eventSize);
+	bool postOwned(size_t eventTypeId, void* eventData, void (*destroy)(void*));
 	uint32_t allocFutureToken();
 	bool enqueue(std::function<void()> callback);
 	bool enqueueWorker(std::function<void()> callback);
