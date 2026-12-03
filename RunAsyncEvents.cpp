@@ -386,6 +386,26 @@ void clearFuturesLocked(RuntimeState& state) {
 
 }  // namespace
 
+const char* toString(ErrorCode code) {
+	switch (code) {
+		case ErrorCode::None:
+			return "None";
+		case ErrorCode::Timeout:
+			return "Timeout";
+		case ErrorCode::Cancelled:
+			return "Cancelled";
+		case ErrorCode::QueueFull:
+			return "QueueFull";
+		case ErrorCode::InvalidState:
+			return "InvalidState";
+		case ErrorCode::Network:
+			return "Network";
+		case ErrorCode::Internal:
+			return "Internal";
+	}
+	return "Unknown";
+}
+
 Result<void> Result<void>::ok() {
 	Result<void> out;
 	out.ok_ = true;

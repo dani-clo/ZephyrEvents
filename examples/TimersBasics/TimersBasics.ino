@@ -1,3 +1,15 @@
+// Timers: a periodic timer stopped after 5 ticks and a one-shot timer
+// cancelled before it fires.
+//
+// Expected Serial Monitor output:
+//   Heartbeat #1
+//   One-shot cancelled before firing: yes
+//   Heartbeat #2
+//   ...
+//   Heartbeat #5
+//   Heartbeat timer cancelled: yes
+// "One-shot timer fired" is never printed.
+
 #include <RunAsyncEvents.h>
 
 using namespace arduino_events;
@@ -30,11 +42,14 @@ void cancelOneShotBeforeFire() {
 
 void setup() {
   Serial.begin(115200);
+  while (!Serial && millis() < 3000) {
+    // Wait up to 3 s for the Serial Monitor, so the first messages are not lost.
+  }
 
   Config cfg;
   cfg.eventQueueCapacity = 16;
   cfg.maxTimers = 8;
-  arduino_events::begin(cfg);
+  Events.begin(cfg);
 
   oneShotTimerId = Events.after(3000, onOneShot);
   heartbeatTimerId = Events.every(1000, onHeartbeat);
@@ -43,5 +58,5 @@ void setup() {
 }
 
 void loop() {
-  arduino_events::update();
+  Events.update();
 }

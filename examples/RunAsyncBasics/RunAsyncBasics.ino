@@ -1,9 +1,21 @@
+// runAsync: run a slow operation in the background and get its result later,
+// while loop() keeps running.
+//
+// Expected Serial Monitor output:
+//   Starting slow operation...
+//   Doing other stuff while waiting...
+//   Doing other stuff while waiting...
+//   Doing other stuff while waiting...
+//   Operation done! Result: 42
+
 #include <RunAsyncEvents.h>
 
 using namespace arduino_events;
 
 // Simulates a slow operation (e.g. sensor read, config save, network call).
 // In a real sketch this would do actual work; here it just blocks for a bit.
+// It runs on a background worker thread, not in loop(): don't use Serial or
+// change variables also used by loop() here; pass the result to resolve().
 void slowOperation(Deferred<int> deferred) {
   if (deferred.isCancelled()) {
     return;
@@ -23,7 +35,8 @@ void doOtherStuff() {
 
 uint32_t progressTimer = 0;
 
-void onOperationDone(const int& result) {
+// Called from loop() (inside Events.update()) with the value passed to resolve().
+void onOperationDone(int result) {
   Serial.print("Operation done! Result: ");
   Serial.println(result);
 
@@ -38,8 +51,11 @@ void onOperationError(const Error& err) {
 
 void setup() {
   Serial.begin(115200);
+  while (!Serial && millis() < 3000) {
+    // Wait up to 3 s for the Serial Monitor, so the first messages are not lost.
+  }
 
-  arduino_events::begin();
+  Events.begin();
 
   Serial.println("Starting slow operation...");
 
@@ -52,5 +68,5 @@ void setup() {
 }
 
 void loop() {
-  arduino_events::update();
+  Events.update();
 }

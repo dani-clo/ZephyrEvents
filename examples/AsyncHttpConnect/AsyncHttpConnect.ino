@@ -1,5 +1,16 @@
+// WiFi workflow with events, plus HTTP requests run in the background with
+// runAsync. The HTTP request is simulated: replace the body of httpGetAsync()
+// with a real blocking HTTP call (e.g. ArduinoHttpClient).
+//
+// Expected Serial Monitor output:
+//   Connecting to WiFi: <your SSID>
+//   WiFi connected: <your SSID>
+//   HTTP status: 200
+//   Body: {"device":"zephyr","ok":true}
+//   Request completed
+//   Health status: 200          <- every 10 s
+
 #include <RunAsyncEvents.h>
-#include <ZephyrClient.h>
 #include <WiFi.h>
 
 #include "arduino_secrets.h"
@@ -18,16 +29,8 @@ struct WifiConnected {
   String ssid;
 };
 
-struct PendingHttpRequest {
-  String url;
-  uint32_t timeoutMs;
-  Deferred<HttpLikeResponse> deferred;
-  bool active;
-};
-
 Subscription wifiSub;
 Future<HttpLikeResponse> pending;
-PendingHttpRequest requestCtx;
 uint32_t wifiPollTimerId = 0;
 bool wifiConnectedEventSent = false;
 
@@ -39,8 +42,8 @@ void onTelemetrySuccess(const HttpLikeResponse& res) {
 }
 
 void onTelemetryError(const Error& err) {
-  Serial.print("HTTP error code: ");
-  Serial.println((int)err.code);
+  Serial.print("HTTP error: ");
+  Serial.println(toString(err.code));
   Serial.print("Message: ");
   Serial.println(err.message);
 }
@@ -56,53 +59,35 @@ void onHealthSuccess(const HttpLikeResponse& res) {
 
 void onHealthError(const Error& err) {
   Serial.print("Health check failed: ");
-  Serial.println((int)err.code);
+  Serial.println(toString(err.code));
 }
 
-void completeHttpRequest() {
-  if (!requestCtx.active) {
-    return;
-  }
-
-  requestCtx.active = false;
-
-  if (requestCtx.deferred.isCancelled()) {
-    return;
-  }
-
-  if (requestCtx.url.length() == 0) {
-    Error err;
-    err.code = ErrorCode::InvalidState;
-    err.message = "empty URL";
-    requestCtx.deferred.reject(err);
-    return;
-  }
-
-  if (requestCtx.timeoutMs < 200) {
-    Error err;
-    err.code = ErrorCode::Timeout;
-    err.message = "request timeout";
-    requestCtx.deferred.reject(err);
-    return;
-  }
-
-  HttpLikeResponse response;
-  response.status = 200;
-  response.body = "{\"device\":\"zephyr\",\"ok\":true}";
-  requestCtx.deferred.resolve(response);
-}
-
-void startHttpRequest(Deferred<HttpLikeResponse> request) {
-  requestCtx.deferred = request;
-  requestCtx.active = true;
-  Events.after(200, completeHttpRequest);
-}
-
-// Example adapter: in real use this wraps a board/client-specific HTTP library.
+// Example adapter: each call starts its own request, so requests can overlap.
+// The lambda runs on a background worker thread; url is copied into it.
+// If the request takes longer than timeoutMs, the future fails with Timeout.
 Future<HttpLikeResponse> httpGetAsync(const String& url, uint32_t timeoutMs = 5000) {
-  requestCtx.url = url;
-  requestCtx.timeoutMs = timeoutMs;
-  return Events.runAsync<HttpLikeResponse>(startHttpRequest);
+  return Events.runAsync<HttpLikeResponse>([url](Deferred<HttpLikeResponse> request) {
+           // Simulated network delay: a real blocking HTTP call goes here.
+           delay(200);
+
+           if (request.isCancelled()) {
+             return;  // timed out or cancelled meanwhile: nobody waits for it
+           }
+
+           if (url.length() == 0) {
+             Error err;
+             err.code = ErrorCode::InvalidState;
+             err.message = "empty URL";
+             request.reject(err);
+             return;
+           }
+
+           HttpLikeResponse response;
+           response.status = 200;
+           response.body = "{\"device\":\"zephyr\",\"ok\":true}";
+           request.resolve(response);
+         })
+      .withTimeout(timeoutMs);
 }
 
 void onWifiConnected(const WifiConnected& ev) {
@@ -144,13 +129,15 @@ void runHealthCheck() {
 
 void setup() {
   Serial.begin(115200);
+  while (!Serial && millis() < 3000) {
+    // Wait up to 3 s for the Serial Monitor, so the first messages are not lost.
+  }
 
   Config cfg;
   cfg.eventQueueCapacity = 32;
   cfg.workerThreadCount = 1;
-  arduino_events::begin(cfg);
+  Events.begin(cfg);
 
-  requestCtx.active = false;
   wifiSub = Events.listen<WifiConnected>(onWifiConnected);
 
   Serial.print("Connecting to WiFi: ");
@@ -166,5 +153,5 @@ void setup() {
 
 void loop() {
   // All callbacks are dispatched here without user-managed threads.
-  arduino_events::update();
+  Events.update();
 }

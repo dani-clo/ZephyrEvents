@@ -1,3 +1,17 @@
+// Events: two listeners for the same event, a one-time listener and unlisten().
+//
+// Expected Serial Monitor output:
+//   Boot event (once), ok = true   <- once: the second BootDone has no listener
+//   A: button count = 1
+//   B: button count = 1
+//   ...
+//   A: button count = 4
+//   B: button count = 4
+//   Unsubscribe B: ok
+//   A: button count = 5            <- from now on only A
+//   A: button count = 6
+//   ...
+
 #include <RunAsyncEvents.h>
 
 using namespace arduino_events;
@@ -48,11 +62,14 @@ void emitBootAgain() {
 
 void setup() {
   Serial.begin(115200);
+  while (!Serial && millis() < 3000) {
+    // Wait up to 3 s for the Serial Monitor, so the first messages are not lost.
+  }
 
   Config cfg;
   cfg.eventQueueCapacity = 16;
   cfg.maxTimers = 8;
-  arduino_events::begin(cfg);
+  Events.begin(cfg);
 
   subA = Events.listen<ButtonPressed>(onButtonA);
   subB = Events.listen<ButtonPressed>(onButtonB);
@@ -67,5 +84,5 @@ void setup() {
 }
 
 void loop() {
-  arduino_events::update();
+  Events.update();
 }

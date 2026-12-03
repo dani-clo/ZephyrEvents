@@ -1,3 +1,18 @@
+// Three async requests: one succeeds, one times out (withTimeout) and one is
+// cancelled (cancel). Each "request" is simulated with a timer that resolves
+// its Deferred later; a late resolve is skipped because isCancelled() is true.
+//
+// Expected Serial Monitor output:
+//   Cancel request result: cancelled
+//   Error code = Cancelled
+//   Message = future cancelled
+//   Future finished
+//   Success value = 42
+//   Future finished
+//   Error code = Timeout
+//   Message = future timeout
+//   Future finished
+
 #include <RunAsyncEvents.h>
 
 using namespace arduino_events;
@@ -66,7 +81,7 @@ void onCancelValue(const int& value) {
 
 void onFutureError(const Error& err) {
   Serial.print("Error code = ");
-  Serial.println((int)err.code);
+  Serial.println(toString(err.code));
   Serial.print("Message = ");
   Serial.println(err.message);
 }
@@ -77,11 +92,14 @@ void onDone() {
 
 void setup() {
   Serial.begin(115200);
+  while (!Serial && millis() < 3000) {
+    // Wait up to 3 s for the Serial Monitor, so the first messages are not lost.
+  }
 
   Config cfg;
   cfg.eventQueueCapacity = 24;
   cfg.maxTimers = 8;
-  arduino_events::begin(cfg);
+  Events.begin(cfg);
 
   successFuture = Events.runAsync<int>(startSuccess);
   successFuture.onDone(onSuccessValue).onError(onFutureError).onFinish(onDone);
@@ -95,5 +113,5 @@ void setup() {
 }
 
 void loop() {
-  arduino_events::update();
+  Events.update();
 }

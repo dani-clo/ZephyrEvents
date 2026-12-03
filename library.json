@@ -1,7 +1,7 @@
 {
   "name": "RunAsyncEvents",
   "keywords": "Asynchronous, asynch, events, future, promise, timers, zephyr",
-  "description": "Arduino library to implement and use asynchronous events in Zephyr.",
+  "description": "Events, timers and background tasks for Arduino boards based on Zephyr.",
   "authors":
   [
     {

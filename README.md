@@ -28,9 +28,9 @@ general-purpose event system.
 
 ## Quick Start
 
-1. In `setup()`, initialize the library with `arduino_events::begin(...)`
+1. In `setup()`, initialize the library with `Events.begin(...)`
 2. Register listeners, timers, or async tasks
-3. In `loop()`, always call `arduino_events::update()`
+3. In `loop()`, always call `Events.update()`
 
 Minimal example:
 
@@ -51,14 +51,14 @@ void emitToggle() {
 
 void setup() {
 	Serial.begin(115200);
-	arduino_events::begin();
+	Events.begin();
 
 	Events.listen<LedToggleEvent>(onLedToggle);
 	Events.every(1000, emitToggle);
 }
 
 void loop() {
-	arduino_events::update();
+	Events.update();
 }
 ```
 
@@ -102,7 +102,7 @@ Inside the async job you receive a `Deferred<T>`:
 You can start with defaults:
 
 ```cpp
-arduino_events::begin();
+Events.begin();
 ```
 
 Or customize:
@@ -114,7 +114,7 @@ cfg.workerQueueCapacity = 16;
 cfg.maxTimers = 16;
 cfg.workerThreadCount = 1;
 cfg.defaultTimeoutMs = 30000;
-arduino_events::begin(cfg);
+Events.begin(cfg);
 ```
 
 Practical meaning of each field:
@@ -129,7 +129,7 @@ Practical meaning of each field:
 
 Errors are reported as `Error`:
 
-- `err.code` (`ErrorCode`)
+- `err.code` (`ErrorCode`, printable with `toString(err.code)`)
 - `err.message`
 - `err.nativeCode` (optional native code)
 
@@ -159,7 +159,7 @@ Main error codes:
 
 ## Best Practices
 
-- Call `arduino_events::update()` in every `loop()`.
+- Call `Events.update()` in every `loop()`.
 - Avoid long callbacks in the main context.
 - In async tasks, check `deferred.isCancelled()` before resolving.
 - Use `listenOnce` for events that should be consumed only once.
@@ -168,8 +168,8 @@ Main error codes:
 ## Quick API
 
 - Init:
-	- `bool arduino_events::begin(const Config& = {})`
-	- `void arduino_events::update(uint32_t budgetMs = 0)`
+	- `bool Events.begin(const Config& = {})`
+	- `void Events.update(uint32_t budgetMs = 0)`
 - Events:
 	- `Events.listen<EventT>(handler)`
 	- `Events.listenOnce<EventT>(handler)`

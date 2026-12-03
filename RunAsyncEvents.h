@@ -38,6 +38,9 @@ enum class ErrorCode : uint8_t {
 	Internal,
 };
 
+// Name of an error code, e.g. "Timeout", for printing.
+const char* toString(ErrorCode code);
+
 struct Error {
 	ErrorCode code = ErrorCode::None;
 	int nativeCode = 0;

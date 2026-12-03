@@ -1,3 +1,19 @@
+// A state machine driven by events: IDLE -> CONNECTING -> READY -> ERROR -> IDLE,
+// with timers simulating the connection, forever.
+//
+// Expected Serial Monitor output:
+//   Current state: IDLE
+//   Starting connection...
+//   Current state: CONNECTING
+//   Connection OK
+//   Current state: READY
+//   Connection failed
+//   Current state: ERROR
+//   Reset done
+//   Current state: IDLE
+//   Starting connection...
+//   ...
+
 #include <RunAsyncEvents.h>
 
 using namespace arduino_events;
@@ -91,11 +107,14 @@ void onReset(const ResetEvent&) {
 
 void setup() {
   Serial.begin(115200);
+  while (!Serial && millis() < 3000) {
+    // Wait up to 3 s for the Serial Monitor, so the first messages are not lost.
+  }
 
   Config cfg;
   cfg.eventQueueCapacity = 24;
   cfg.maxTimers = 8;
-  arduino_events::begin(cfg);
+  Events.begin(cfg);
 
   Events.listen<StartConnectEvent>(onStartConnect);
   Events.listen<ConnectOkEvent>(onConnectOk);
@@ -107,5 +126,5 @@ void setup() {
 }
 
 void loop() {
-  arduino_events::update();
+  Events.update();
 }
