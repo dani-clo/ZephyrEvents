@@ -121,7 +121,9 @@ struct RuntimeMutex {
 	void timerWorkHandler(struct k_work* work);
 
 uint64_t nowMs() {
-		return k_cyc_to_ms_floor64(static_cast<uint64_t>(sys_clock_cycle_get_32()));
+	// k_uptime_get() is 64-bit and monotonic; the 32-bit HW cycle counter
+	// wraps within seconds on fast cores (e.g. ~9 s at 480 MHz).
+	return static_cast<uint64_t>(k_uptime_get());
 }
 
 struct HandlerEntry {
