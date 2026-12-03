@@ -18,12 +18,22 @@ namespace arduino_events {
 
 Runtime& Events = Runtime::instance();
 
+// Worker stacks are reserved statically for all kMaxWorkerThreads workers,
+// whatever Config::workerThreadCount is: override these to save RAM or to
+// give jobs more stack.
+#ifndef RUNASYNCEVENTS_MAX_WORKER_THREADS
+#define RUNASYNCEVENTS_MAX_WORKER_THREADS 4
+#endif
+#ifndef RUNASYNCEVENTS_WORKER_STACK_SIZE
+#define RUNASYNCEVENTS_WORKER_STACK_SIZE 3072
+#endif
+
 namespace {
-constexpr size_t kMaxWorkerThreads = 4;
-constexpr size_t kWorkerStackSize = 3072;
+constexpr size_t kMaxWorkerThreads = RUNASYNCEVENTS_MAX_WORKER_THREADS;
+constexpr size_t kWorkerStackSize = RUNASYNCEVENTS_WORKER_STACK_SIZE;
 K_THREAD_STACK_ARRAY_DEFINE(g_workerStacks, kMaxWorkerThreads, kWorkerStackSize);
 struct k_work_q g_workerQueues[kMaxWorkerThreads];
-bool g_workerQueueStarted[kMaxWorkerThreads] = {false, false, false, false};
+bool g_workerQueueStarted[kMaxWorkerThreads] = {};
 }  // namespace
 
 namespace {
@@ -540,13 +550,22 @@ bool Runtime::begin(const Config& config) {
 	}
 	state.nextWorkerQueue = 0;
 
+	// Workers run at the priority of the sketch thread calling begin(), and
+	// preemptible: a job that computes without sleeping is time-sliced with
+	// loop() instead of starving it, as a cooperative thread would.
+	int workerPriority = k_thread_priority_get(k_current_get());
+	if (workerPriority < 0) {
+		workerPriority = K_PRIO_PREEMPT(0);
+	}
+
 	for (size_t i = 0; i < state.workerQueueCount; ++i) {
 		if (g_workerQueueStarted[i]) {
+			k_thread_priority_set(k_work_queue_thread_get(&g_workerQueues[i]), workerPriority);
 			continue;
 		}
 		k_work_queue_start(&g_workerQueues[i], g_workerStacks[i],
 									 K_THREAD_STACK_SIZEOF(g_workerStacks[i]),
-									 CONFIG_SYSTEM_WORKQUEUE_PRIORITY, nullptr);
+									 workerPriority, nullptr);
 		g_workerQueueStarted[i] = true;
 	}
 
@@ -672,6 +691,10 @@ void Runtime::update(uint32_t budgetMs) {
 			break;
 		}
 	}
+
+	// loop() usually spins without sleeping: let workers of the same priority
+	// run even when time slicing is disabled.
+	k_yield();
 }
 
 Subscription Runtime::registerHandler(size_t eventTypeId, RawEventHandler handler, bool once) {

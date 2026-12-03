@@ -122,7 +122,7 @@ Practical meaning of each field:
 - `eventQueueCapacity`: how many events and callbacks can wait for `update()`
 - `workerQueueCapacity`: how many `runAsync` jobs can wait for a free worker; beyond that the future fails with `QueueFull`
 - `maxTimers`: how many timers (`after`/`every`) can be active at the same time
-- `workerThreadCount`: number of parallel workers (max 4)
+- `workerThreadCount`: number of parallel workers (max 4); each has a 3 KB stack, and the stacks of all 4 are always reserved in RAM
 - `defaultTimeoutMs`: timeout applied to every future; change it per future with `withTimeout(ms)` (`0` disables it)
 
 ## Error Handling
