@@ -213,6 +213,10 @@ class Runtime {
 	// Call from sketch loop() to dispatch queued callbacks on sketch context.
 	void update(uint32_t budgetMs = 0);
 
+	// Events, timer ticks and future callbacks lost since begin() because the
+	// queue was full or out of memory: increase eventQueueCapacity if not 0.
+	uint32_t droppedCallbacks() const;
+
 	template <typename EventT>
 	Subscription listen(EventHandler<EventT> handler) {
 		return registerHandler(typeId<EventT>(),

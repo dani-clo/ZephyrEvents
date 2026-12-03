@@ -52,8 +52,39 @@ static void testWorkerLimitAcrossRestart() {
   Events.end();
 }
 
+static void testDroppedFutureCallbacks(bool reject, bool queueFull) {
+  Config config;
+  config.eventQueueCapacity = 1;
+  Events.begin(config);
+  int called = 0;
+  auto future = Events.runAsync<int>([reject](Deferred<int> d) {
+    if (reject) {
+      Error error;
+      error.code = ErrorCode::Internal;
+      d.reject(error);
+    } else {
+      d.resolve(42);
+    }
+  });
+  for (int i = 0; i < 5; ++i) {
+    future.onDone([&](const int&) { ++called; });
+    future.onError([&](const Error&) { ++called; });
+    future.onFinish([&]() { ++called; });
+  }
+  if (queueFull) assert(Events.post(0));
+  runNextWorker();
+  assert(Events.droppedCallbacks() == (queueFull ? 10 : 9));
+  Events.update();
+  assert(called == (queueFull ? 0 : 1));
+  Events.end();
+}
+
 int main() {
   testReentrantFutureRelease();
   testWorkerLimitAcrossRestart();
+  testDroppedFutureCallbacks(false, false);
+  testDroppedFutureCallbacks(true, false);
+  testDroppedFutureCallbacks(false, true);
+  testDroppedFutureCallbacks(true, true);
   std::cout << "Runtime regressions passed\n";
 }

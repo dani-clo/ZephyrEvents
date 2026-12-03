@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <any>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -10,6 +11,7 @@
 
 #if __has_include(<zephyr/kernel.h>)
 #include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
 #else
 #error "This library requires Zephyr environment."
 #endif
@@ -185,12 +187,34 @@ struct RuntimeState {
 	std::vector<char> callbackQueueStorage;
 	volatile bool callbackQueueReady = false;
 
+	// Atomic: also updated from interrupt context by post().
+	std::atomic<uint32_t> droppedCallbacks{0};
+	std::atomic<bool> dropWarned{false};
+	std::atomic<bool> notRunningWarned{false};
+
 	mutable RuntimeMutex mutex;
 };
 
 RuntimeState& rt() {
 	static RuntimeState s;
 	return s;
+}
+
+// Something could not be queued: count it and warn once on the console.
+// ISR-safe.
+void noteDropped(RuntimeState& state) {
+	state.droppedCallbacks.fetch_add(1, std::memory_order_relaxed);
+	if (!state.dropWarned.exchange(true)) {
+		printk("RunAsyncEvents: queue full, events or callbacks dropped "
+					 "(call update() more often or increase eventQueueCapacity)\n");
+	}
+}
+
+// An API was used while the runtime is stopped: warn once on the console.
+void noteNotRunning(RuntimeState& state) {
+	if (!state.notRunningWarned.exchange(true)) {
+		printk("RunAsyncEvents: runtime not running, call Events.begin() first\n");
+	}
 }
 
 // Stops a timer and frees its slot. If its handler is running right now, it is
@@ -212,6 +236,7 @@ bool pushCallbackLocked(RuntimeState& state, std::function<void()> callback) {
 
 	void* rawPayload = k_malloc(sizeof(CallbackPayload));
 	if (rawPayload == nullptr) {
+		noteDropped(state);
 		return false;
 	}
 
@@ -223,6 +248,7 @@ bool pushCallbackLocked(RuntimeState& state, std::function<void()> callback) {
 
 	if (k_msgq_put(&state.callbackQueue, &queued, K_NO_WAIT) != 0) {
 		destroyCallbackPayload(payload);
+		noteDropped(state);
 		return false;
 	}
 
@@ -301,24 +327,18 @@ void queueFutureCallbacksLocked(RuntimeState& state, const std::shared_ptr<Futur
 
 	if (runSuccess) {
 		for (auto& cb : successHandlers) {
-			if (!pushCallbackLocked(state, [cb = std::move(cb), payload]() { cb(*payload); })) {
-				break;
-			}
+			(void)pushCallbackLocked(state, [cb = std::move(cb), payload]() { cb(*payload); });
 		}
 	}
 
 	if (runError) {
 		for (auto& cb : errorHandlers) {
-			if (!pushCallbackLocked(state, [cb = std::move(cb), err]() { cb(err); })) {
-				break;
-			}
+			(void)pushCallbackLocked(state, [cb = std::move(cb), err]() { cb(err); });
 		}
 	}
 
 	for (auto& cb : finallyHandlers) {
-		if (!pushCallbackLocked(state, std::move(cb))) {
-			break;
-		}
+		(void)pushCallbackLocked(state, std::move(cb));
 	}
 }
 
@@ -605,6 +625,9 @@ bool Runtime::begin(const Config& config) {
 		state.timers.push_back(std::move(timer));
 	}
 
+	state.droppedCallbacks = 0;
+	state.dropWarned = false;
+	state.notRunningWarned = false;
 	state.running = true;
 	// Ids and tokens keep counting across begin()/end() so that handles from a
 	// previous session never alias new subscriptions, timers or futures.
@@ -625,6 +648,10 @@ void Runtime::end() {
 	// starts them, including if begin() starts a new session in the meantime.
 	clearFuturesLocked(state);
 	drainCallbackQueueLocked(state);
+}
+
+uint32_t Runtime::droppedCallbacks() const {
+	return rt().droppedCallbacks.load(std::memory_order_relaxed);
 }
 
 bool Runtime::isRunning() const {
@@ -701,6 +728,7 @@ Subscription Runtime::registerHandler(size_t eventTypeId, RawEventHandler handle
 	auto& state = rt();
 	LockGuard<RuntimeMutex> lock(state.mutex);
 	if (!state.running) {
+		noteNotRunning(state);
 		return {};
 	}
 
@@ -722,13 +750,18 @@ bool Runtime::postInline(size_t eventTypeId, const void* eventData, size_t event
 	// ISR-safe and the flags are only changed by begin()/end().
 	auto& state = rt();
 	if (!state.running || !state.callbackQueueReady || eventSize > kInlineEventSize) {
+		noteNotRunning(state);
 		return false;
 	}
 
 	QueuedCallback queued;
 	queued.eventTypeId = eventTypeId;
 	memcpy(queued.inlineEvent, eventData, eventSize);
-	return k_msgq_put(&state.callbackQueue, &queued, K_NO_WAIT) == 0;
+	if (k_msgq_put(&state.callbackQueue, &queued, K_NO_WAIT) != 0) {
+		noteDropped(state);
+		return false;
+	}
+	return true;
 }
 
 bool Runtime::postOwned(size_t eventTypeId, void* eventData, void (*destroy)(void*)) {
@@ -736,6 +769,7 @@ bool Runtime::postOwned(size_t eventTypeId, void* eventData, void (*destroy)(voi
 	LockGuard<RuntimeMutex> lock(state.mutex);
 	if (!state.running || !state.callbackQueueReady) {
 		destroy(eventData);
+		noteNotRunning(state);
 		return false;
 	}
 
@@ -745,6 +779,7 @@ bool Runtime::postOwned(size_t eventTypeId, void* eventData, void (*destroy)(voi
 	queued.destroy = destroy;
 	if (k_msgq_put(&state.callbackQueue, &queued, K_NO_WAIT) != 0) {
 		destroy(eventData);
+		noteDropped(state);
 		return false;
 	}
 	return true;
@@ -771,6 +806,7 @@ uint32_t Runtime::after(uint32_t delayMs, std::function<void()> callback) {
 	auto& state = rt();
 	LockGuard<RuntimeMutex> lock(state.mutex);
 	if (!state.running) {
+		noteNotRunning(state);
 		return 0;
 	}
 
@@ -808,7 +844,11 @@ uint32_t Runtime::after(uint32_t delayMs, std::function<void()> callback) {
 uint32_t Runtime::every(uint32_t periodMs, std::function<void()> callback) {
 	auto& state = rt();
 	LockGuard<RuntimeMutex> lock(state.mutex);
-	if (!state.running || periodMs == 0) {
+	if (!state.running) {
+		noteNotRunning(state);
+		return 0;
+	}
+	if (periodMs == 0) {
 		return 0;
 	}
 
@@ -1095,6 +1135,7 @@ uint32_t Runtime::allocFutureToken() {
 	auto& state = rt();
 	LockGuard<RuntimeMutex> lock(state.mutex);
 	if (!state.running) {
+		noteNotRunning(state);
 		return 0;
 	}
 
